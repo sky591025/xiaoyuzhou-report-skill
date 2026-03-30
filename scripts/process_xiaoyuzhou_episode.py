@@ -10,15 +10,14 @@ import sys
 import tempfile
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 import imageio_ffmpeg
 import requests
-import whisper
 
-DEFAULT_VAULT_ROOT = Path.home() / "Documents" / "Obsidian Vault"
-DEFAULT_OUTPUT_DIR = str(Path.cwd() / "podcast_output")
-DEFAULT_WHISPER_SEGMENT_SECONDS = 1800
+DEFAULT_VAULT_ROOT = Path("/Users/meng/Documents/Obsidian Vault")
+DEFAULT_OUTPUT_DIR = "/Users/meng/VScode_Project/podcast_output"
+DEFAULT_DOUBAO_SEGMENT_SECONDS = 1800
 DEFAULT_USER_PROFILE = "汽车行业的用户体验工程师"
 DEFAULT_ANALYSIS_MODEL = os.environ.get("XIAOYUZHOU_ANALYSIS_MODEL", "gpt-4.1-mini")
 OPENAI_CHAT_COMPLETIONS_URL = "https://api.openai.com/v1/chat/completions"
@@ -42,7 +41,7 @@ def resolve_binary(name: str) -> str:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="下载小宇宙单集、用 Whisper 转写，并自动生成 Obsidian 分析笔记。"
+        description="下载小宇宙单集、用 Doubao ASR 转写，并自动生成 Obsidian 分析笔记。"
     )
     parser.add_argument("url", help="小宇宙单集 URL")
     parser.add_argument("--vault-root", default=str(DEFAULT_VAULT_ROOT))
@@ -52,30 +51,15 @@ def parse_args() -> argparse.Namespace:
         help="用于存放播客产物的目录，脚本会为每期创建一个独立子目录；支持绝对路径",
     )
     parser.add_argument(
-        "--transcribe-model",
-        default=os.environ.get("XIAOYUZHOU_WHISPER_MODEL", "small"),
-        help="Whisper 模型名，例如 tiny/base/small/medium/large",
-    )
-    parser.add_argument(
-        "--whisper-language",
-        default=os.environ.get("XIAOYUZHOU_WHISPER_LANGUAGE"),
-        help="可选的 Whisper 语言代码，例如 zh 或 en",
-    )
-    parser.add_argument(
-        "--whisper-device",
-        default=os.environ.get("XIAOYUZHOU_WHISPER_DEVICE", "cpu"),
-        help="Whisper 运行设备，默认 cpu",
-    )
-    parser.add_argument(
         "--segment-seconds",
         type=int,
         default=int(
             os.environ.get(
-                "XIAOYUZHOU_WHISPER_SEGMENT_SECONDS",
-                str(DEFAULT_WHISPER_SEGMENT_SECONDS),
+                "XIAOYUZHOU_DOUBAO_SEGMENT_SECONDS",
+                str(DEFAULT_DOUBAO_SEGMENT_SECONDS),
             )
         ),
-        help="长音频切片时长，单位秒",
+        help="长音频切片时长，单位秒；默认 1800，可设为 0 表示不切片",
     )
     parser.add_argument(
         "--analysis-model",
@@ -155,6 +139,25 @@ def download_audio(url: str, output_template: str) -> Path:
     return media_files[0]
 
 
+def extract_direct_audio_url(metadata: Dict[str, Any]) -> Optional[str]:
+    direct = metadata.get("url")
+    if isinstance(direct, str) and direct.startswith(("http://", "https://")):
+        return direct
+
+    formats = metadata.get("formats")
+    if isinstance(formats, list):
+        for item in formats:
+            if not isinstance(item, dict):
+                continue
+            url = item.get("url")
+            if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+                continue
+            if item.get("vcodec") in (None, "none"):
+                return url
+
+    return None
+
+
 def get_duration_seconds(audio_path: Path) -> float:
     ffprobe_path = shutil.which("ffprobe")
     if ffprobe_path:
@@ -197,7 +200,7 @@ def format_hms(seconds: float) -> str:
 
 def split_audio_if_needed(audio_path: Path, segment_seconds: int) -> List[Dict[str, Any]]:
     duration = get_duration_seconds(audio_path)
-    if duration <= segment_seconds:
+    if segment_seconds <= 0 or duration <= segment_seconds:
         return [{"path": audio_path, "offset_seconds": 0}]
 
     temp_dir = Path(tempfile.mkdtemp(prefix="xzy_chunks_"))
@@ -230,28 +233,31 @@ def split_audio_if_needed(audio_path: Path, segment_seconds: int) -> List[Dict[s
     return parts
 
 
-def load_whisper_model(model_name: str, device: str) -> Any:
-    return whisper.load_model(model_name, device=device)
+def resolve_doubao_script() -> Path:
+    script_path = Path(__file__).resolve().parents[2] / "doubao-asr" / "scripts" / "transcribe.py"
+    if not script_path.exists():
+        raise RuntimeError(
+            "找不到 doubao-asr skill 脚本，请先安装：clawhub install doubao-asr"
+        )
+    return script_path
 
 
-def transcribe_chunk(
-    audio_path: Path, model: Any, language: Optional[str] = None
-) -> Dict[str, Any]:
-    return model.transcribe(
-        str(audio_path),
-        language=language or None,
-        fp16=False,
-        verbose=False,
-    )
+def normalize_doubao_output(text: str) -> str:
+    text = text.replace("\r\n", "\n").strip()
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text
 
 
-def build_transcript(
-    parts: List[Dict[str, Any]], model: Any, language: Optional[str]
-) -> str:
+def transcribe_chunk_via_doubao(audio_source: Union[Path, str]) -> str:
+    script_path = resolve_doubao_script()
+    output = run_command(["python3", str(script_path), str(audio_source)])
+    return normalize_doubao_output(output)
+
+
+def build_transcript(parts: List[Dict[str, Any]]) -> str:
     sections = []
     for index, part in enumerate(parts, start=1):
-        result = transcribe_chunk(part["path"], model, language)
-        transcript = re.sub(r"\s+", " ", result.get("text", "")).strip()
+        transcript = transcribe_chunk_via_doubao(part["path"])
         stamp = format_hms(part["offset_seconds"])
         sections.append(f"## [{stamp}] Raw Part {index}\n\n{transcript}".strip())
     return "\n\n".join(sections).strip()
@@ -327,6 +333,13 @@ def cleanup_episode_dir(episode_dir: Path, keep_paths: List[Path]) -> None:
             shutil.rmtree(child, ignore_errors=True)
         else:
             child.unlink(missing_ok=True)
+
+
+def sync_note_to_vault_root(note_path: Path, vault_root: Path, title: str) -> Path:
+    ensure_dir(vault_root)
+    vault_note_path = vault_root / f"{title}.md"
+    vault_note_path.write_text(note_path.read_text(encoding="utf-8"), encoding="utf-8")
+    return vault_note_path
 
 
 def generate_analysis_markdown(
@@ -420,6 +433,7 @@ def main() -> None:
     title = sanitize_filename(metadata.get("title") or "Xiaoyuzhou Episode")
     uploader = metadata.get("uploader") or metadata.get("channel") or ""
     upload_date = metadata.get("upload_date") or ""
+    direct_audio_url = extract_direct_audio_url(metadata)
 
     stem_parts = [part for part in [upload_date, title] if part]
     stem = sanitize_filename(" - ".join(stem_parts) or title)
@@ -447,13 +461,14 @@ def main() -> None:
         "uploader": uploader,
         "upload_date": upload_date,
         "source_url": args.url,
-        "transcription_backend": "whisper",
-        "transcribe_model": args.transcribe_model,
+        "transcription_backend": "doubao-asr",
+        "transcribe_model": "Seed-ASR 2.0 Standard",
         "analysis_model": args.analysis_model,
         "user_profile": args.user_profile,
         "user_focus": args.user_focus,
         "episode_dir": str(episode_dir),
         "audio_path": str(audio_path),
+        "direct_audio_url": direct_audio_url or "",
         "transcript_path": str(transcript_path),
         "note_path": str(note_path),
         "generated_at": datetime.now().isoformat(timespec="seconds"),
@@ -466,16 +481,16 @@ def main() -> None:
         elif not args.skip_analysis:
             raise SystemExit("跳过转写时，预期 transcript 文件已存在，但没有找到。")
     else:
-        parts = split_audio_if_needed(audio_path, args.segment_seconds)
-        whisper_model = load_whisper_model(args.transcribe_model, args.whisper_device)
+        if direct_audio_url:
+            parts = [{"path": direct_audio_url, "offset_seconds": 0.0}]
+        else:
+            parts = split_audio_if_needed(audio_path, args.segment_seconds)
         try:
-            transcript_text = build_transcript(parts, whisper_model, args.whisper_language)
+            transcript_text = build_transcript(parts)
         finally:
-            chunk_parent = (
-                parts[0]["path"].parent
-                if parts and parts[0]["path"] != audio_path
-                else None
-            )
+            chunk_parent = None
+            if parts and isinstance(parts[0]["path"], Path) and parts[0]["path"] != audio_path:
+                chunk_parent = parts[0]["path"].parent
             if chunk_parent and chunk_parent.name.startswith("xzy_chunks_"):
                 shutil.rmtree(chunk_parent, ignore_errors=True)
 
@@ -510,9 +525,16 @@ def main() -> None:
         else:
             result["analysis_status"] = "skipped_missing_openai_api_key"
 
+    if note_path.exists():
+        vault_note_path = sync_note_to_vault_root(note_path, vault_root, title)
+        result["vault_note_path"] = str(vault_note_path)
+
+    keep_paths = [audio_path, transcript_path]
+    if note_path.exists():
+        keep_paths.append(note_path)
     cleanup_episode_dir(
         episode_dir,
-        [audio_path, transcript_path, note_path],
+        keep_paths,
     )
 
     print(json.dumps(result, ensure_ascii=False, indent=2))

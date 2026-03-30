@@ -1,15 +1,15 @@
 ---
-name: xiaoyuzhou-podcast-obsidian
-description: 当用户给出小宇宙单集链接，并希望你自动提取音频、下载到本地、用 Whisper 转写、按 8 模块框架分析内容、生成 Markdown，并保存到 Obsidian 时使用。
+name: 小宇宙转报告
+description: 当用户给出小宇宙单集链接，并希望你自动提取音频、下载到本地、用豆包 ASR 转写、按 8 模块框架分析内容、生成 Markdown，并保存到 Obsidian 时使用。
 ---
 
-# 小宇宙链接转 Obsidian 笔记
+# 小宇宙转报告
 
 当用户提供类似 `https://www.xiaoyuzhoufm.com/episode/...` 的小宇宙单集链接，并希望完成整条处理链路时，使用这个 skill：
 
 1. 从网页中提取节目音频
 2. 把音频下载到本地
-3. 用 Whisper 默认 `small` 模型完成原始转写
+3. 用已安装的 `doubao-asr` skill 完成原始转写
 4. 由当前对话里的大模型对 transcript 做二次整理：
    分段、加标点、修正少量明显识别噪音
 5. 按内置的 8 模块框架分析整理后的转写稿
@@ -22,15 +22,18 @@ description: 当用户给出小宇宙单集链接，并希望你自动提取音�
 ## 前置条件
 
 - 机器上需要可用的 `yt-dlp` 和 `ffmpeg`
-- 本地 Python 环境里需要安装 `openai-whisper`
-- 默认 Obsidian 仓库为 `~/Documents/Obsidian Vault`
+- 工作区需已安装 `doubao-asr` skill（例如：`clawhub install doubao-asr`）
+- 默认只需配置 `VOLCENGINE_API_KEY`，因为脚本会优先直接使用小宇宙解析出的音频 URL 调豆包 ASR
+- 只有在拿不到音频直链、必须回退到本地文件上传时，才需要额外配置：`VOLCENGINE_ACCESS_KEY_ID`、`VOLCENGINE_SECRET_ACCESS_KEY`、`VOLCENGINE_TOS_BUCKET`、`VOLCENGINE_TOS_REGION`
+- 默认 Obsidian 仓库为 `/Users/meng/Documents/Obsidian Vault`
 - 默认用户画像为 `汽车行业的用户体验工程师`
-- 默认工作区结果目录为当前目录下的 `./podcast_output`
+- 默认工作区结果目录为 `/Users/meng/VScode_Project/podcast_output`
 
 如果用户希望写入其他 vault，传入 `--vault-root`。
 这个 skill 的推荐工作方式是：
 
-- 脚本负责下载音频和跑 Whisper 原始转写
+- 脚本负责下载音频，并优先拿小宇宙解析出的原始音频 URL 直接调用 `skills/doubao-asr/scripts/transcribe.py` 做原始转写
+- 只有拿不到直链时，才回退到本地文件路径模式（此时 `doubao-asr` 会走 TOS 上传）
 - Codex 在当前会话里负责 transcript 的分段和标点整理
 - Codex 在工作区里保留完整 bundle：`audio`、`transcript`、`note`
 - Codex 再把分析 note 写入 Obsidian vault 根目录
@@ -51,10 +54,7 @@ python3 scripts/process_xiaoyuzhou_episode.py "<episode-url>"
 常用参数：
 
 - `--vault-root "/path/to/vault"`
-- `--output-dir "./podcast_output"`
-- `--transcribe-model "small"`
-- `--whisper-language "zh"`
-- `--whisper-device "cpu"`
+- `--output-dir "/Users/meng/VScode_Project/podcast_output"`
 - `--segment-seconds 1800`
 - `--analysis-model "gpt-4.1-mini"`
 - `--user-profile "汽车行业的用户体验工程师"`
@@ -68,8 +68,9 @@ python3 scripts/process_xiaoyuzhou_episode.py "<episode-url>"
 - 用 `yt-dlp` 提取元数据并下载音频
 - 在工作区结果目录中为当前节目创建独立文件夹
 - 把音频保存进这个工作区节目文件夹
-- 在长音频场景下自动切片
-- 用本地 Whisper 默认 `small` 模型完成原始转写
+- 优先复用小宇宙解析出的原始音频 URL，直接调用豆包 ASR
+- 只有缺少直链时，才在长音频场景下自动切片并回退到本地文件路径模式
+- 用豆包 ASR 完成原始转写
 - 保存原始 transcript，供当前对话模型继续整理
 - 在配置了 `OPENAI_API_KEY` 时调用模型自动生成分析笔记
 - 最终在工作区只保留 `audio`、`transcript`、`note` 三个交付文件
@@ -83,7 +84,7 @@ python3 scripts/process_xiaoyuzhou_episode.py "<episode-url>"
 
 ### 3. 整理 transcript
 
-在 Whisper 跑完后，先读取 transcript 原始内容，再由当前对话里的大模型做整理。
+在豆包 ASR 跑完后，先读取 transcript 原始内容，再由当前对话里的大模型做整理。
 
 整理要求：
 
@@ -91,6 +92,7 @@ python3 scripts/process_xiaoyuzhou_episode.py "<episode-url>"
 - 补足基础标点
 - 尽量保留原意，不要改写成摘要
 - 对明显的 ASR 噪音做轻微修正，但不要杜撰
+- 豆包返回的说话人标签可以保留；如影响阅读，可在整理时适度合并
 
 整理完成后，把结果写回最终的 `transcript_path`。
 
@@ -133,7 +135,7 @@ python3 scripts/process_xiaoyuzhou_episode.py "<episode-url>" --skip-download --
 - 保持专业、分析性、可执行的表达风格
 - frontmatter 中尽量保留有价值的节目元数据
 - 默认以“汽车行业的用户体验工程师”为目标读者来定制应用建议
-- transcript 的分段和标点由当前对话里的大模型完成，而不是直接依赖 Whisper 原始输出
+- transcript 的分段和标点由当前对话里的大模型完成，而不是直接依赖豆包 ASR 的原始输出
 - transcript 需要有清晰分段，不要输出整篇大段纯文本
 - transcript 需要保留或补足基础标点，尽量提升可读性
 - 工作区中的同一期播客结果需要把 `audio`、`transcript`、`note` 放在同一个文件夹中
