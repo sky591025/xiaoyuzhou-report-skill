@@ -1,4 +1,4 @@
 interface:
-  display_name: "小宇宙转 Obsidian"
-  short_description: "下载、转写并分析播客笔记"
-  default_prompt: "使用 $xiaoyuzhou-podcast-obsidian 把这个小宇宙链接整理成 Obsidian Markdown 笔记。"
+  display_name: "小宇宙转报告"
+  short_description: "下载、转写并生成 Obsidian 播客笔记"
+  default_prompt: "使用 $小宇宙转报告 把这个小宇宙链接整理成 Markdown 报告，并写入 Obsidian。"
